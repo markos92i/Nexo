@@ -73,6 +73,7 @@ public enum DisconnectReason: Error, Codable, Sendable, Equatable {
     case leftRoom
     case hostClosed
     case hostRejected
+    case expelled
     case roomUnavailable
     case roomFull
     case activityInactive

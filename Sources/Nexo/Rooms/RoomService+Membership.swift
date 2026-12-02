@@ -154,6 +154,24 @@ extension RoomService {
         )
     }
 
+    /// Solo el host. El expulsado recibe el cierre de la sala y sus intentos de
+    /// volver, incluida la recuperación tras una caída, se rechazan.
+    public func expel(_ deviceID: DeviceID, from roomID: RoomID) {
+        guard let session = sessions[roomID],
+              session.isLocalHost,
+              deviceID != identity.deviceID else { return }
+        session.expelledDeviceIDs.insert(deviceID)
+        session.removeJoinRequests(for: deviceID)
+        guard session.contains(deviceID) else { return }
+        // Antes de quitarlo, mientras aún es miembro para el envío.
+        send(
+            .roomClosed(RoomClosedPayload(roomID: roomID, reason: .expelled)),
+            to: [deviceID],
+            roomID: roomID
+        )
+        remove(deviceID: deviceID, from: session)
+    }
+
     // MARK: - Perfil
 
     /// Lleva el perfil local a las salas unidas. El host reescribe su propia
@@ -208,6 +226,19 @@ extension RoomService {
                 .joinRoomRejected(JoinRoomRejectedPayload(
                     roomID: payload.roomID,
                     reason: .roomUnavailable,
+                    requestID: payload.requestID
+                )),
+                to: [peer.deviceID],
+                roomID: payload.roomID
+            )
+            return
+        }
+
+        guard !session.expelledDeviceIDs.contains(peer.deviceID) else {
+            send(
+                .joinRoomRejected(JoinRoomRejectedPayload(
+                    roomID: payload.roomID,
+                    reason: .expelled,
                     requestID: payload.requestID
                 )),
                 to: [peer.deviceID],

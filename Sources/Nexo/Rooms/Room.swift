@@ -105,6 +105,7 @@ public final class Room: Identifiable {
     public var members: [RoomMember] { membership.members }
     public private(set) var accessState: RoomAccessState
     public private(set) var pendingJoinRequests: [RoomJoinRequest] = []
+    var expelledDeviceIDs: Set<DeviceID> = []
     public private(set) var activities: [ActivityID: any Activity] = [:]
     public private(set) var events: [RoomEvent] = []
 

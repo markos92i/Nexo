@@ -288,6 +288,11 @@ public final class NexoRuntime<RoomState: Sendable> {
         Task { @NexoActor in rooms.leave(roomID) }
     }
 
+    public func expel(_ deviceID: DeviceID, from roomID: RoomID) {
+        guard let rooms else { return }
+        Task { @NexoActor in rooms.expel(deviceID, from: roomID) }
+    }
+
     /// Lleva el perfil completo a la identidad y a las salas unidas. Sin identidad
     /// no hay nada que actualizar: se aplica cuando se lee.
     private func applyProfile(republishes: Bool) async {
