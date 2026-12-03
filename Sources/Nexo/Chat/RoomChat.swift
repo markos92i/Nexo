@@ -27,6 +27,9 @@ public final class RoomChat {
     /// snapshot. El chat no tiene flujo propio: los mensajes viajan por los
     /// canales de chat y transferencia, y la sala agrega ambos.
     var onChange: (@NexoActor () -> Void)?
+    /// Se llama cuando entra un adjunto de otro miembro, venga en vivo, por replay
+    /// o por sincronización, para que las transferencias pidan lo que falte.
+    var onForeignAttachment: (@NexoActor (ChatMessage) -> Void)?
     /// IDs ya vistos: el mismo mensaje puede llegar otra vez por replay. Se
     /// mantiene aparte de la ventana visible para que un replay viejo no
     /// reinserte un mensaje ya descartado.
@@ -133,6 +136,7 @@ public final class RoomChat {
         if let attachment = message.attachment, transfers[attachment.transferID] == nil {
             transfers[attachment.transferID] = .offered
         }
+        if message.attachment != nil { onForeignAttachment?(message) }
         onChange?()
     }
 
@@ -154,6 +158,9 @@ public final class RoomChat {
             if let attachment = message.attachment, transfers[attachment.transferID] == nil {
                 transfers[attachment.transferID] = .offered
             }
+            if message.attachment != nil, message.senderDeviceID != identity.deviceID {
+                onForeignAttachment?(message)
+            }
         }
 
         if didChange { onChange?() }
@@ -169,6 +176,12 @@ public final class RoomChat {
 
     public func transferState(for transferID: UUID) -> FileTransferState? {
         transfers[transferID]
+    }
+
+    /// El mensaje que lleva una transferencia, mientras siga en el historial. Es el
+    /// registro de qué archivo es y de quién lo envió.
+    public func message(forTransfer transferID: UUID) -> ChatMessage? {
+        store.messages(for: roomID).last { $0.attachment?.transferID == transferID }
     }
 
     public func clearHistory() {

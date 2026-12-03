@@ -28,6 +28,8 @@ public final class FileTransferService: RoomTransferHandling {
         var acknowledgedIndexes: [DeviceID: Int] = [:]
         var offer: FileOffer?
         var nextChunkIndex = 0
+        /// Asked for the file while this upload was already running without them.
+        var waitingRequesters: Set<DeviceID> = []
         var preparation: Task<PreparedTransferFile, Error>?
         var pumpTask: Task<Void, Never>?
         weak var room: Room?
@@ -70,6 +72,8 @@ public final class FileTransferService: RoomTransferHandling {
         let url: URL
         let file: TransferFile
         let size: Int64
+        /// Set when we sent the file: the same offer serves later requests.
+        var outgoingOffer: FileOffer? = nil
     }
 
     private struct Deadline {
@@ -237,7 +241,7 @@ public final class FileTransferService: RoomTransferHandling {
                 chunkSize: chunkSize
             )
             upload.offer = offer
-            localFiles[id] = LocalFile(url: prepared.url, file: file, size: prepared.size)
+            localFiles[id] = LocalFile(url: prepared.url, file: file, size: prepared.size, outgoingOffer: offer)
             update(id, state: .offered, in: room)
             if upload.originalRecipients.isEmpty {
                 finishUpload(upload, in: room)
@@ -266,6 +270,29 @@ public final class FileTransferService: RoomTransferHandling {
         terminate(transferID, state: .cancelled, reason: reason, in: room)
     }
 
+    /// Picks up a transfer that ended cancelled or failed, under the same ID so the
+    /// chat message carrying it resumes. The sender offers the file again to whoever
+    /// lacks it; a receiver asks the sender, who must still be in the room.
+    public func retry(_ transferID: UUID, in room: Room) {
+        guard room.accessState == .joined, hasEndedUnfinished(transferID),
+              uploads[transferID] == nil, downloads[transferID] == nil else { return }
+        if localFiles[transferID]?.outgoingOffer != nil {
+            reoffer(transferID, to: nil, in: room)
+        } else if localFiles[transferID] == nil, let carrier = room.chat?.message(forTransfer: transferID) {
+            requestFile(transferID, from: carrier.senderDeviceID, in: room)
+        }
+    }
+
+    /// A file announced in the chat that never reached us (we joined late or were
+    /// offline when it was offered) is asked for. A live message usually trails its
+    /// offer, so this only acts when nothing at all is known about the transfer.
+    public func attachmentArrived(_ message: ChatMessage, in room: Room) {
+        guard let id = message.attachment?.transferID, room.accessState == .joined,
+              states[id] == nil, terminalDates[id] == nil, localFiles[id] == nil,
+              uploads[id] == nil, downloads[id] == nil else { return }
+        requestFile(id, from: message.senderDeviceID, in: room)
+    }
+
     public func cancelAll(in room: Room) {
         let ids = uploads.values.filter { $0.roomID == room.roomID }.map(\.id)
             + downloads.values.filter { $0.offer.roomID == room.roomID }.map { $0.offer.transferID }
@@ -282,6 +309,10 @@ public final class FileTransferService: RoomTransferHandling {
         for download in Array(downloads.values)
         where download.offer.roomID == room.roomID && !room.contains(download.sender) {
             abort(download.offer.transferID, reason: .peerDisconnected, in: room)
+        }
+        for (id, state) in states where state == .offered && uploads[id] == nil && downloads[id] == nil {
+            guard let sender = room.chat?.message(forTransfer: id)?.senderDeviceID, !room.contains(sender) else { continue }
+            abort(id, reason: .peerDisconnected, in: room)
         }
     }
 
@@ -308,8 +339,12 @@ public final class FileTransferService: RoomTransferHandling {
             if let upload = uploads[rejection.transferID], upload.roomID == room.roomID,
                upload.recipients.contains(member.deviceID) {
                 removeRecipients([member.deviceID], from: upload, reason: rejection.reason, in: room)
+            } else if let upload = uploads[rejection.transferID], upload.roomID == room.roomID {
+                upload.waitingRequesters.remove(member.deviceID)
             } else if let download = downloads[rejection.transferID],
                       download.offer.roomID == room.roomID, download.sender == member.deviceID {
+                terminate(rejection.transferID, state: .failed(rejection.reason), reason: rejection.reason, in: room, notify: false)
+            } else if isAwaitingAnswer(rejection.transferID, from: member.deviceID, in: room) {
                 terminate(rejection.transferID, state: .failed(rejection.reason), reason: rejection.reason, in: room, notify: false)
             }
         case .acknowledge(let ack):
@@ -324,6 +359,9 @@ public final class FileTransferService: RoomTransferHandling {
             startPumping(ack.transferID, in: room)
         case .chunk(let chunk):
             receive(chunk: chunk, from: member, in: room)
+        case .request(let control):
+            guard control.roomID == room.roomID else { return }
+            serve(control.transferID, to: member.deviceID, in: room)
         case .completed(let control):
             guard control.roomID == room.roomID, let upload = uploads[control.transferID],
                   upload.roomID == room.roomID, let offer = upload.offer,
@@ -467,14 +505,29 @@ public final class FileTransferService: RoomTransferHandling {
         } else {
             update(upload.id, state: .completed(url: local.url), in: room)
         }
+        if !upload.waitingRequesters.isEmpty {
+            reoffer(upload.id, to: upload.waitingRequesters, in: room)
+        }
     }
 
     // MARK: - Receiving by chunks
 
     private func accept(offer: FileOffer, from member: RoomMember, in room: Room) {
-        guard offer.roomID == room.roomID, states[offer.transferID] == nil,
-              terminalDates[offer.transferID] == nil, localFiles[offer.transferID] == nil,
-              uploads[offer.transferID] == nil, downloads[offer.transferID] == nil else { return }
+        let id = offer.transferID
+        guard offer.roomID == room.roomID, localFiles[id] == nil,
+              uploads[id] == nil, downloads[id] == nil else { return }
+        let carrier = room.chat?.message(forTransfer: id)
+        if let carrier {
+            // The chat message says which file this is and who sends it.
+            guard carrier.senderDeviceID == member.deviceID, let attachment = carrier.attachment,
+                  Self.offer(offer, matches: attachment) else { return }
+        }
+        if states[id] != nil || terminalDates[id] != nil {
+            // A known ID only comes back for the file in the chat that we still lack.
+            guard carrier != nil, states[id] == .offered || hasEndedUnfinished(id) else { return }
+            states.removeValue(forKey: id)
+            terminalDates.removeValue(forKey: id)
+        }
         guard offer.fileSize > 0, offer.fileSize <= Limits.maximumTransferBytes else {
             reject(offer, reason: .fileTooLarge(offer.fileSize), in: room, to: member.deviceID)
             return
@@ -496,7 +549,6 @@ public final class FileTransferService: RoomTransferHandling {
             reject(offer, reason: Self.reason(for: error), in: room, to: member.deviceID)
             return
         }
-        let id = offer.transferID
         let download = Download(offer: offer, sender: member.deviceID, file: file, room: room)
         downloads[id] = download
         armDeadline(id, in: room)
@@ -598,6 +650,78 @@ public final class FileTransferService: RoomTransferHandling {
         }
     }
 
+    // MARK: - Requests and retries
+
+    private func hasEndedUnfinished(_ id: UUID) -> Bool {
+        switch states[id] {
+        case .cancelled, .failed: true
+        default: false
+        }
+    }
+
+    /// We asked `sender` for the file and are still waiting for its offer.
+    private func isAwaitingAnswer(_ id: UUID, from sender: DeviceID, in room: Room) -> Bool {
+        states[id] == .offered && uploads[id] == nil && downloads[id] == nil
+            && room.chat?.message(forTransfer: id)?.senderDeviceID == sender
+    }
+
+    private static func offer(_ offer: FileOffer, matches attachment: ChatAttachment) -> Bool {
+        offer.transferID == attachment.transferID && offer.fileName == attachment.fileName
+            && offer.mimeType == attachment.mimeType && offer.fileSize == attachment.fileSize
+            && offer.checksum == attachment.checksum
+    }
+
+    /// Shows the transfer as pending until the sender's offer arrives or the deadline passes.
+    private func requestFile(_ id: UUID, from sender: DeviceID, in room: Room) {
+        guard room.contains(sender) else {
+            update(id, state: .failed(.peerDisconnected), in: room)
+            return
+        }
+        terminalDates.removeValue(forKey: id)
+        update(id, state: .offered, in: room)
+        room.outbox.send(
+            FileTransferMessage.request(FileTransferControl(transferID: id, roomID: room.roomID)),
+            channel: .fileTransfer, to: [sender]
+        )
+        armDeadline(id, in: room)
+    }
+
+    /// Only the original sender answers, from its own copy; without one it says so.
+    private func serve(_ id: UUID, to requester: DeviceID, in room: Room) {
+        guard localFiles[id]?.outgoingOffer != nil else {
+            room.outbox.send(
+                FileTransferMessage.reject(FileTransferRejection(transferID: id, roomID: room.roomID, reason: .fileReadFailed)),
+                channel: .fileTransfer, to: [requester]
+            )
+            return
+        }
+        if let upload = uploads[id] {
+            // Already on its way to them, or they get it once this upload ends.
+            if !upload.recipients.contains(requester) { upload.waitingRequesters.insert(requester) }
+            return
+        }
+        reoffer(id, to: [requester], in: room)
+    }
+
+    /// Same file, offer and ID as the first time. `nil` sends to every original
+    /// recipient that doesn't have it yet.
+    private func reoffer(_ id: UUID, to requested: Set<DeviceID>?, in room: Room) {
+        guard uploads[id] == nil, let local = localFiles[id], let offer = local.outgoingOffer,
+              offer.roomID == room.roomID else { return }
+        let lacking = requested ?? Set((recipientOutcomes[id] ?? [:]).compactMap { $0.value == .completed ? nil : $0.key })
+        let recipients = lacking.filter { room.contains($0) }
+        guard !recipients.isEmpty else { return }
+        do { try TransferBudget.reactivate(local.file.token, peers: recipients) } catch { return }
+        let upload = Upload(id: id, room: room, file: local.file, recipients: recipients)
+        upload.offer = offer
+        uploads[id] = upload
+        for peer in recipients { recipientOutcomes[id, default: [:]][peer] = .pending }
+        terminalDates.removeValue(forKey: id)
+        update(id, state: .offered, in: room)
+        room.outbox.send(FileTransferMessage.offer(offer), channel: .fileTransfer, to: Array(recipients))
+        armDeadline(id, in: room)
+    }
+
     // MARK: - Lifetime and progress
 
     private func usableRoom(_ room: Room?, for id: UUID) -> Room? {
@@ -619,12 +743,14 @@ public final class FileTransferService: RoomTransferHandling {
     private func terminate(_ id: UUID, state: FileTransferState, reason: DisconnectReason, in room: Room, notify: Bool = true) {
         let file: TransferFile
         let peers: [DeviceID]
+        var waiting: Set<DeviceID> = []
         if let upload = uploads[id], upload.roomID == room.roomID {
             uploads.removeValue(forKey: id)
             upload.preparation?.cancel()
             upload.pumpTask?.cancel()
             peers = Array(upload.recipients.subtracting(upload.completedRecipients))
             for peer in peers { recipientOutcomes[id]?[peer] = .rejected(reason) }
+            waiting = upload.waitingRequesters
             file = upload.file
         } else if let download = downloads[id], download.offer.roomID == room.roomID {
             downloads.removeValue(forKey: id)
@@ -632,6 +758,17 @@ public final class FileTransferService: RoomTransferHandling {
             download.pendingChunks.removeAll()
             peers = [download.sender]
             file = download.file
+        } else if states[id] == .offered, let sender = room.chat?.message(forTransfer: id)?.senderDeviceID {
+            // Only asked for: nothing to tear down, but the sender should drop the request.
+            deadlines.removeValue(forKey: id)?.task.cancel()
+            if notify {
+                room.outbox.send(
+                    FileTransferMessage.cancel(FileTransferRejection(transferID: id, roomID: room.roomID, reason: reason)),
+                    channel: .fileTransfer, to: [sender]
+                )
+            }
+            update(id, state: state, in: room)
+            return
         } else { return }
         if notify, !peers.isEmpty {
             room.outbox.send(
@@ -646,6 +783,16 @@ public final class FileTransferService: RoomTransferHandling {
             dispose(file)
         }
         update(id, state: state, in: room)
+        guard !waiting.isEmpty else { return }
+        // Others asked meanwhile: they still get the file unless the sender itself gave up.
+        if case .senderCancelled = reason {
+            room.outbox.send(
+                FileTransferMessage.cancel(FileTransferRejection(transferID: id, roomID: room.roomID, reason: reason)),
+                channel: .fileTransfer, to: Array(waiting)
+            )
+        } else {
+            reoffer(id, to: waiting, in: room)
+        }
     }
 
     private func armDeadline(_ id: UUID, in room: Room) {
@@ -805,6 +952,17 @@ private enum TransferBudget {
             }
         }
         reservations[token] = Reservation(bytes: bytes, peers: peers)
+    }
+
+    /// Reopens a finished reservation for a retry, under the same limits as a new one.
+    static func reactivate(_ token: UUID, peers: Set<DeviceID>) throws(FileTransferError) {
+        guard let existing = reservations.removeValue(forKey: token) else { throw .resourceLimit }
+        do {
+            try reserve(token, bytes: existing.bytes, peers: peers)
+        } catch {
+            reservations[token] = existing
+            throw error
+        }
     }
 
     static func resize(_ token: UUID, bytes: Int64) { reservations[token]?.bytes = bytes }

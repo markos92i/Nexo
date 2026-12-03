@@ -131,7 +131,7 @@ public final class Room: Identifiable {
     private var snapshotContinuations: [UUID: AsyncStream<RoomSnapshot>.Continuation] = [:]
     private var snapshotTask: Task<Void, Never>?
     private var revision: UInt64 = 0
-    private weak var transferService: (any TransferURLProviding)?
+    private weak var transferService: (any RoomTransferHandling)?
 
     private let membership: RoomMembership
     private let identity: LocalIdentity
@@ -211,8 +211,12 @@ public final class Room: Identifiable {
         )
     }
 
-    func bindTransfers(_ service: any TransferURLProviding) {
+    func bindTransfers(_ service: any RoomTransferHandling) {
         transferService = service
+        chat?.onForeignAttachment = { [weak self] message in
+            guard let self else { return }
+            self.transferService?.attachmentArrived(message, in: self)
+        }
     }
 
     private func publishSnapshot() {

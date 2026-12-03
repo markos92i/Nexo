@@ -81,7 +81,15 @@ exige TLS 1.3, así que el handshake falla siempre con
   snapshot nuevo reemplaza al pendiente, nunca adelanta a una orden fiable.
 - **Recuperación**: el `RoomOutbox` mantiene un journal breve; al reconectar un
   peer, se reenvían los mensajes conservando el `messageID`, y el receptor
-  descarta duplicados (idempotente).
+  descarta duplicados (idempotente). Además, en cada reconexión se sincroniza el
+  historial del chat. Los mensajes de texto no tienen acuse ni estado de entrega.
+- **Archivos**: no entran en el journal. El mensaje de chat del adjunto es el
+  registro del archivo (ID, nombre, tipo, tamaño, checksum y remitente). Quien ve
+  un adjunto que no tiene (entró tarde o estaba desconectado) se lo pide al
+  remitente con `request`, y `retry(_:in:)` reanuda una transferencia cancelada o
+  fallida. En ambos casos el remitente repite la misma oferta con el mismo ID, así
+  que el mensaje se reanuda en lugar de duplicarse. Un receptor solo acepta un ID
+  ya conocido si coincide con el adjunto del chat y viene de quien lo envió.
 - **Eventos de actividad sin lector**: `GenericActivity.events` guarda hasta 256
   eventos emitidos antes de que haya lector y se los entrega, en orden, al
   primero.

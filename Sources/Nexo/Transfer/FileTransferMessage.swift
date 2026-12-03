@@ -16,6 +16,10 @@ public enum FileTransferMessage: Codable, Sendable, Equatable {
     case acknowledge(FileTransferAcknowledgement)
     case chunk(FileChunk)
     case completed(FileTransferControl)
+    /// Un receptor pide al emisor un archivo que le falta: llegó tarde a la sala, se
+    /// le cortó la conexión o pulsó reintentar. El emisor responde con la misma oferta
+    /// y el mismo ID, así que el mensaje del chat se reanuda en lugar de duplicarse.
+    case request(FileTransferControl)
 }
 
 // MARK: - FileOffer

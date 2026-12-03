@@ -29,6 +29,9 @@ public protocol RoomTransferHandling: TransferURLProviding {
     func reconcileMembers(in room: Room)
     /// Procesa un envelope del canal `.fileTransfer` recibido de un miembro.
     func handle(envelope: Envelope, from member: RoomMember, in room: Room)
+    /// Un mensaje de chat de otro miembro con adjunto acaba de entrar en el
+    /// historial (en vivo, por replay o por sincronización).
+    func attachmentArrived(_ message: ChatMessage, in room: Room)
 }
 
 // MARK: - RoomsSnapshot
