@@ -1,6 +1,9 @@
 import Foundation
 import Network
 import OSLog
+#if canImport(UIKit)
+import UIKit
+#endif
 
 // MARK: - PermissionState
 
@@ -160,7 +163,12 @@ private actor ProbeState {
         case .failed(let error):
             let permissionState: PermissionState = LocalNetworkDenial.isDenied(error) ? .denied : .granted
             resumeIfNeeded(with: permissionState, browser: browser, continuation: continuation)
-        case .cancelled, .setup, .waiting:
+        case .waiting(let error):
+            // A denied permission surfaces as .waiting, not .failed, so without this the 3 s timeout reports it as granted.
+            if LocalNetworkDenial.isDenied(error) {
+                resumeIfNeeded(with: .denied, browser: browser, continuation: continuation)
+            }
+        case .cancelled, .setup:
             break
         @unknown default:
             break
@@ -199,8 +207,13 @@ public struct PermissionsGuidance: Sendable {
     }
 
     /// URL para abrir los Ajustes de la app (si está disponible).
-    public var settingsURL: URL? {
-        URL(string: "App-prefs:")
+    /// The public settings URL: "App-prefs:" is private API and App Review rejects it.
+    @MainActor public var settingsURL: URL? {
+        #if canImport(UIKit)
+        URL(string: UIApplication.openSettingsURLString)
+        #else
+        nil
+        #endif
     }
 }
 
@@ -213,7 +226,8 @@ enum LocalNetworkDenial {
         if let nwError = error as? NWError {
             switch nwError {
             case .posix(.EACCES), .posix(.EPERM): return true
-            case .dns(let code) where code == -65555: return true
+            // kDNSServiceErr_NoAuth and kDNSServiceErr_PolicyDenied.
+            case .dns(let code) where code == -65555 || code == -65570: return true
             default: break
             }
         }
